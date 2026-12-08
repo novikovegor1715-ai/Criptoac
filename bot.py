@@ -1,20 +1,29 @@
+import os
 import json
-import urllib.parse
 import urllib.request
+import urllib.parse
+import urllib.error
+from datetime import datetime, timezone
 
-# CRYPTOAS - MARKET ANALYSIS
-BYBIT_URL = "https://api.bybit.com"
+# КРИПТОАС — Bybit signal bot
 
-SYMBOLS = ["BTCUSDT", "ETHUSDT", "SOLUSDT"]
+TELEGRAM_TOKEN = os.getenv("TELEGRAM_TOKEN")
+CHAT_ID = os.getenv("CHAT_ID")
+
+BYBIT_URL = "https://api.bybit.com/v5/market/kline"
+
+SYMBOLS = ["BTCUSDT", "ETHUSDT"]
+TIMEFRAME = "15"
+CANDLE_LIMIT = 100
 
 
 def get_json(url):
     request = urllib.request.Request(
         url,
-        headers={"User-Agent": "CryptoAs/1.0"}
+        headers={"User-Agent": "CryptoAssignalBot/1.0"}
     )
 
-    with urllib.request.urlopen(request, timeout=15) as response:
+    with urllib.request.urlopen(request, timeout=20) as response:
         return json.loads(response.read().decode("utf-8"))
 
 
@@ -22,107 +31,130 @@ def get_candles(symbol):
     params = urllib.parse.urlencode({
         "category": "linear",
         "symbol": symbol,
-        "interval": "60",
-        "limit": "100"
+        "interval": TIMEFRAME,
+        "limit": CANDLE_LIMIT
     })
 
-    data = get_json(
-        f"{BYBIT_URL}/v5/market/kline?{params}"
-    )
+    data = get_json(BYBIT_URL + "?" + params)
 
     if data.get("retCode") != 0:
-        raise Exception(data.get("retMsg", "Bybit API error"))
+        raise RuntimeError("Ошибка Bybit: " + str(data.get("retMsg")))
 
     candles = data["result"]["list"]
+
+    # Bybit отдаёт свечи от новых к старым.
     candles.reverse()
 
-    # Exclude unfinished candle
-    candles = candles[:-1]
-
-    return [float(candle[4]) for candle in candles]
+    return candles
 
 
 def calculate_ema(values, period):
     multiplier = 2 / (period + 1)
-    ema = sum(values[:period]) / period
+    ema = values[0]
 
-    for price in values[period:]:
-        ema = (price - ema) * multiplier + ema
+    result = [ema]
 
-    return ema
+    for value in values[1:]:
+        ema = (value - ema) * multiplier + ema
+        result.append(ema)
 
-
-def calculate_rsi(values, period=14):
-    changes = [
-        values[i] - values[i - 1]
-        for i in range(1, len(values))
-    ]
-
-    gains = [max(change, 0) for change in changes]
-    losses = [max(-change, 0) for change in changes]
-
-    average_gain = sum(gains[-period:]) / period
-    average_loss = sum(losses[-period:]) / period
-
-    if average_gain == 0 and average_loss == 0:
-        return 50
-
-    if average_loss == 0:
-        return 100
-
-    rs = average_gain / average_loss
-
-    return 100 - (100 / (1 + rs))
+    return result
 
 
-def analyze_market(symbol):
-    prices = get_candles(symbol)
+def analyze(symbol):
+    candles = get_candles(symbol)
 
-    if len(prices) < 50:
-        raise Exception("Not enough market data")
+    # Исключаем последнюю свечу: она может быть незакрытой.
+    closed = candles[:-1]
 
-    ema20 = calculate_ema(prices, 20)
-    ema50 = calculate_ema(prices, 50)
-    rsi = calculate_rsi(prices)
+    if len(closed) < 30:
+        return None
 
-    price = prices[-1]
+    closes = [float(candle[4]) for candle in closed]
 
-    if ema20 > ema50 and 50 < rsi < 70:
-        signal = "BUY"
-    elif ema20 < ema50 and 30 < rsi < 50:
-        signal = "SELL"
+    ema9 = calculate_ema(closes, 9)
+    ema21 = calculate_ema(closes, 21)
+
+    previous_fast = ema9[-2]
+    previous_slow = ema21[-2]
+
+    current_fast = ema9[-1]
+    current_slow = ema21[-1]
+
+    price = closes[-1]
+
+    if previous_fast <= previous_slow and current_fast > current_slow:
+        direction = "BUY"
+        emoji = "🟢"
+        description = "Возможный восходящий сигнал"
+
+    elif previous_fast >= previous_slow and current_fast < current_slow:
+        direction = "SELL"
+        emoji = "🔴"
+        description = "Возможный нисходящий сигнал"
+
     else:
-        signal = "WAIT"
+        return None
 
-    return {
-        "symbol": symbol,
-        "price": price,
-        "ema20": ema20,
-        "ema50": ema50,
-        "rsi": rsi,
-        "signal": signal
-    }
+    candle_time = datetime.fromtimestamp(
+        int(closed[-1][0]) / 1000,
+        tz=timezone.utc
+    ).strftime("%Y-%m-%d %H:%M UTC")
+
+    return (
+        f"{emoji} КРИПТОАС — СИГНАЛ\n\n"
+        f"Монета: {symbol}\n"
+        f"Направление: {direction}\n"
+        f"Цена закрытия: {price:.4f} USDT\n"
+        f"Таймфрейм: 15 минут\n"
+        f"EMA 9 / EMA 21\n\n"
+        f"{description}\n"
+        f"Свеча: {candle_time}\n\n"
+        f"⚠️ Это аналитический сигнал, не гарантия прибыли. "
+        f"Перед сделкой проверь риск."
+    )
+
+
+def send_telegram(message):
+    if not TELEGRAM_TOKEN or not CHAT_ID:
+        raise RuntimeError("Не настроены TELEGRAM_TOKEN и CHAT_ID")
+
+    url = (
+        f"https://api.telegram.org/bot"
+        f"{TELEGRAM_TOKEN}/sendMessage"
+    )
+
+    payload = urllib.parse.urlencode({
+        "chat_id": CHAT_ID,
+        "text": message
+    }).encode("utf-8")
+
+    request = urllib.request.Request(url, data=payload)
+
+    with urllib.request.urlopen(request, timeout=20) as response:
+        result = json.loads(response.read().decode("utf-8"))
+
+    if not result.get("ok"):
+        raise RuntimeError("Ошибка Telegram: " + str(result))
 
 
 def main():
-    print("================================")
-    print("       CRYPTOAS STARTED")
-    print("================================")
+    print("КРИПТОАС запущен")
 
     for symbol in SYMBOLS:
         try:
-            result = analyze_market(symbol)
+            print("Анализируем", symbol)
 
-            print(f"\n{symbol}")
-            print(f"Price: {result['price']:.4f} USDT")
-            print(f"EMA 20: {result['ema20']:.4f}")
-            print(f"EMA 50: {result['ema50']:.4f}")
-            print(f"RSI: {result['rsi']:.2f}")
-            print(f"Signal: {result['signal']}")
-            print("-------------------------------")
+            signal = analyze(symbol)
+
+            if signal:
+                send_telegram(signal)
+                print("Сигнал отправлен:", symbol)
+            else:
+                print("Сигнала нет:", symbol)
 
         except Exception as error:
-            print(f"Error analyzing {symbol}: {error}")
+            print(f"Ошибка {symbol}: {error}")
 
 
 if __name__ == "__main__":
